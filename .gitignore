@@ -1,0 +1,15 @@
+# 本机与服务器配置、数据库转储及名单备份均不入库。
+.env
+.env.*
+/recite-config*
+!/recite-config.example.php
+*.json
+*.csv
+*.sql
+!/schema.sql
+*.log
+*.tar.gz
+*.sha256
+*.zip
+/.claude/
+/.recite-*
