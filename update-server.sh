@@ -8,8 +8,18 @@ readonly asset='recite-board.tar.gz'
 readonly files=(index.html api.php)
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $# == 1 ]] || fail '用法：bash update-server.sh /站点根目录'
-for cmd in curl tar sha256sum php flock stat cmp; do
+archive=''
+if [[ $# == 3 && $2 == --offline && -n $3 ]]; then
+  archive=$3
+  [[ -f "$archive" && -r "$archive" ]] || fail "找不到或无法读取离线发布包：$archive"
+  [[ -f "$archive.sha256" && -r "$archive.sha256" ]] || fail "请将同版本校验文件放到发布包旁：$archive.sha256"
+elif [[ $# != 1 ]]; then
+  fail '用法：bash update-server.sh /站点根目录 [--offline /路径/recite-board.tar.gz]'
+fi
+if [[ -z "$archive" ]]; then
+  command -v curl >/dev/null || fail '在线更新需要 curl，或使用 --offline 加载本地发布包。'
+fi
+for cmd in tar sha256sum php flock stat cmp; do
   command -v "$cmd" >/dev/null || fail "缺少命令：$cmd"
 done
 site=$(cd -- "$1" && pwd -P) || fail '站点目录不存在或无法访问。'
@@ -55,10 +65,17 @@ download() {
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 10 --max-time 120 --retry 2 --output "$2" "$release_url/$1"
 }
-printf '正在下载最新正式版…\n'
-download "$asset" "$work/$asset"
-download "$asset.sha256" "$work/$asset.sha256"
+if [[ -n "$archive" ]]; then
+  printf '正在读取离线发布包…\n'
+  cp -- "$archive" "$work/$asset"
+  cp -- "$archive.sha256" "$work/$asset.sha256"
+else
+  printf '正在下载最新正式版…\n'
+  download "$asset" "$work/$asset" && download "$asset.sha256" "$work/$asset.sha256" ||
+    fail '下载失败。可从正式发布页下载程序包与校验文件，上传后使用 --offline 更新。'
+fi
 expected=$(<"$work/$asset.sha256")
+expected=${expected%$'\r'}
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail '发布包校验文件格式有误。'
 actual=$(sha256sum -- "$work/$asset")
 [[ "${actual%% *}" == "$expected" ]] || fail '发布包校验失败，未更新任何文件。'

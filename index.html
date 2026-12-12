@@ -154,6 +154,18 @@
       display: inline-block;
     }
 
+    .save-status[data-status="busy"] .save-dot {
+      background: var(--amber-600);
+    }
+
+    .save-status[data-status="error"] .save-dot {
+      background: var(--vermilion-600);
+    }
+
+    .save-status[data-status="error"], .helper-text[data-status="error"] {
+      color: var(--vermilion-600);
+    }
+
     .class-switcher {
       display: flex;
       align-items: center;
@@ -1746,7 +1758,10 @@
   <div class="modal-backdrop" id="manageModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="manageModalTitle">
     <div class="modal modal-manage">
       <div class="modal-header">
-        <h2 id="manageModalTitle" style="font-size: 20px; font-weight: 700;">管理中心</h2>
+        <div class="form-row">
+          <h2 id="manageModalTitle" style="font-size: 20px; font-weight: 700;">管理中心</h2>
+          <span id="manageSaveStatus" class="helper-text" role="status" style="margin: 0;"></span>
+        </div>
         <button type="button" class="modal-close" id="btnCloseManageModal" aria-label="关闭管理中心">×</button>
       </div>
 
@@ -1977,8 +1992,9 @@
       const CLOUD_MODE = location.protocol === 'https:' || location.protocol === 'http:';
       const cloud = {
         token: null, revision: null, confirmed: null, reading: null,
-        writing: false, ready: false, problem: '', epoch: 0
+        writing: false, queued: false, ready: false, problem: '', epoch: 0
       };
+      let localSaveFailed = false;
       let state = CLOUD_MODE
         ? { ...createDefaultState(), classes: [], passages: [], activeClassId: null }
         : loadState();
@@ -2014,13 +2030,20 @@
         return Date.now() < editDeadline;
       }
 
+      function updateChecklistHint() {
+        const hint = document.getElementById('checklistAccessHint');
+        hint.textContent = !hasEditAccess() ? '只读模式，解锁后可修改进度' :
+          cloud.problem ? '云端未同步，请返回看板重试' :
+          cloud.writing ? '正在保存至云端，可继续勾选…' :
+          localSaveFailed ? '本地保存失败，请先导出备份' :
+          CLOUD_MODE ? '云端已同步，可继续勾选' : '勾选后自动保存在本机';
+      }
+
       function syncChecklistAccess(unlocked = hasEditAccess()) {
         document.getElementById('btnCheckAllScope').hidden = !unlocked;
         document.getElementById('btnUncheckAllScope').hidden = !unlocked;
         document.getElementById('btnUnlockChecklist').hidden = unlocked;
-        document.getElementById('checklistAccessHint').textContent = unlocked
-          ? '点击篇目即可实时保存并更新进度'
-          : '只读模式，解锁后可修改进度';
+        updateChecklistHint();
         document.querySelectorAll(CHECKLIST_EDIT_CONTROLS).forEach(button => {
           button.disabled = !unlocked;
           if (button.hasAttribute('data-toggle-vol-all')) button.hidden = !unlocked;
@@ -2057,14 +2080,15 @@
           : '只读模式';
       }
 
-      function requireEditAccess(showMessage = true) {
-        if (hasEditAccess()) {
-          if (!CLOUD_MODE || (cloud.ready && !cloud.writing && !cloud.problem)) return true;
-          if (showMessage) showToast(cloud.writing ? '上一项修改正在保存，请稍候' : '请先同步最新的云端数据');
+      function requireEditAccess({ progress = false, silent = false } = {}) {
+        if (!hasEditAccess()) {
+          refreshEditAccess();
+          if (!silent) showToast('当前为只读模式，请先输入密码解锁');
           return false;
         }
-        refreshEditAccess();
-        if (showMessage) showToast('当前为只读模式，请先输入密码解锁');
+        // 只有进度变更可以排队；导入、重置及管理操作仍需等待上一笔写入完成。
+        if (!CLOUD_MODE || (cloud.ready && cloud.token && !cloud.problem && (!cloud.writing || progress))) return true;
+        if (!silent) showToast(cloud.writing ? '上一项修改正在保存，请稍候' : '请先同步最新的云端数据');
         return false;
       }
 
@@ -2099,6 +2123,10 @@
         const dialog = document.getElementById('editPasswordDialog');
         if (dialog.open) return;
         refreshEditAccess();
+        if (cloud.writing) {
+          showToast('上一项修改正在保存，请稍候再解锁');
+          return;
+        }
         if (CLOUD_MODE && (!cloud.ready || cloud.problem)) {
           showToast('请先同步最新的云端数据，再输入密码解锁', 'error');
           void syncCloud(true);
@@ -2295,6 +2323,7 @@
           return cleaned;
         } catch (err) {
           console.error('Failed to load state from localStorage:', err);
+          localSaveFailed = true;
           return createDefaultState();
         }
       }
@@ -2333,8 +2362,8 @@
         refreshEditAccess();
       }
 
-      function cloudSnapshot() {
-        const { version, catalogVersion, updatedAt, classes, passages } = state;
+      function cloudSnapshot(source = state) {
+        const { version, catalogVersion, updatedAt, classes, passages } = source;
         return structuredClone({ version, catalogVersion, updatedAt, classes, passages });
       }
 
@@ -2384,20 +2413,39 @@
         return cloud.reading;
       }
 
+      function warnPendingSave(event) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+
       async function saveCloudState() {
+        if (cloud.writing) {
+          // 页面已包含后续所有勾选。只保留一笔待写入任务，不为每次点击复制整份名单。
+          cloud.queued = true;
+          return;
+        }
         const token = cloud.token;
-        if (!cloud.ready || !token || cloud.writing) return;
         cloud.epoch++;
         cloud.writing = true;
-        const snapshot = cloudSnapshot();
+        window.addEventListener('beforeunload', warnPendingSave);
         updateSaveStatus();
         try {
-          const result = await cloudApi('save', { body: { revision: cloud.revision, state: snapshot }, token });
-          if (!/^[1-9]\d*$/.test(result.revision)) throw new Error('云端未确认本次保存。');
-          cloud.revision = result.revision;
-          cloud.confirmed = { ...snapshot, updatedAt: result.updatedAt || snapshot.updatedAt };
-          state.updatedAt = cloud.confirmed.updatedAt;
+          do {
+            if (!token || token !== cloud.token || !hasEditAccess()) {
+              throw Object.assign(new Error('页面已锁定，部分进度未保存。请核对后重新勾选。'), { status: 401 });
+            }
+            cloud.queued = false;
+            const snapshot = cloudSnapshot();
+            const result = await cloudApi('save', { body: { revision: cloud.revision, state: snapshot }, token });
+            if (!/^[1-9]\d*$/.test(result.revision)) throw new Error('云端未确认本次保存。');
+            // 只确认本次实际发出的快照。下一次使用服务器刚返回的版本号和最新勾选。
+            cloud.revision = result.revision;
+            cloud.confirmed = { ...snapshot, updatedAt: result.updatedAt || snapshot.updatedAt };
+            state.updatedAt = cloud.confirmed.updatedAt;
+          } while (cloud.queued);
         } catch (error) {
+          // 失败时不能把本地整份旧快照重放到其他页面的新版本上。
+          cloud.queued = false;
           cloud.problem = error.status === 409 ? '数据已更新，本次修改未保存' : '本次修改未获云端确认';
           if (error.status === 401 && cloud.token === token) lockEditAccess();
           closeConfirm();
@@ -2406,6 +2454,7 @@
           showToast(error.status ? error.message : '云端未确认保存，正在重新获取最新记录。请核对后再操作。', 'error');
         } finally {
           cloud.writing = false;
+          window.removeEventListener('beforeunload', warnPendingSave);
           updateSaveStatus();
           if (cloud.problem) {
             if (cloud.reading) await cloud.reading;
@@ -2427,19 +2476,29 @@
           return;
         }
         if (!hasEditAccess()) return;
-        state.updatedAt = new Date().toISOString();
+        persistLocalState(state);
+      }
+
+      function persistLocalState(next) {
+        next.updatedAt = new Date().toISOString();
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-          updateSaveStatus();
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+          localSaveFailed = false;
         } catch (err) {
           console.error('Failed to save state:', err);
-          showToast('本地存储空间不足，请先导出 JSON 备份', 'error');
+          localSaveFailed = true;
+          showToast('本地保存失败，请检查浏览器存储空间或导出 JSON 备份', 'error');
         }
+        updateSaveStatus();
+        return !localSaveFailed;
       }
 
       function updateSaveStatus() {
         const el = document.getElementById('saveStatusText');
-        if (!el) return;
+        const management = document.getElementById('manageSaveStatus');
+        const status = (cloud.problem || localSaveFailed) ? 'error' : cloud.writing ? 'busy' : 'ready';
+        document.getElementById('saveStatus').dataset.status = management.dataset.status = status;
+        updateChecklistHint();
         if (CLOUD_MODE) {
           document.getElementById('btnRefreshCloud').disabled = cloud.writing;
           el.textContent = cloud.writing ? '正在保存至云端…' :
@@ -2448,6 +2507,12 @@
             cloud.revision === '0' ? '云端暂无存档 · 显示默认名单' :
             `云端已同步 · ${new Date(state.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}`;
           el.title = cloud.problem;
+          management.textContent = el.textContent;
+          return;
+        }
+        management.textContent = localSaveFailed ? '本地存储异常' : '本机存储';
+        if (localSaveFailed) {
+          el.textContent = '本地存储异常 · 请检查备份';
           return;
         }
         const d = state.updatedAt ? new Date(state.updatedAt) : new Date();
@@ -2482,15 +2547,18 @@
           el.style.opacity = '0';
           el.style.transition = 'opacity 0.25s ease';
           setTimeout(() => el.remove(), 260);
-        }, 2400);
+        }, type === 'error' ? 6000 : 2400);
       }
 
       function openConfirm(title, message, okLabel, onConfirm) {
-        if (!requireEditAccess()) return;
+        const access = { progress: !!ui.openStudentId && !ui.manageOpen };
+        if (!requireEditAccess(access)) return;
         document.getElementById('confirmTitle').textContent = title;
         document.getElementById('confirmMessage').textContent = message;
         document.getElementById('btnConfirmOk').textContent = okLabel || '确认';
-        ui.confirmCallback = onConfirm;
+        ui.confirmCallback = () => {
+          if (requireEditAccess(access)) onConfirm();
+        };
         document.getElementById('confirmModalBackdrop').classList.add('open');
       }
 
@@ -3168,7 +3236,7 @@
       }
 
       function toggleStudentPassage(passageId) {
-        if (!requireEditAccess()) return;
+        if (!requireEditAccess({ progress: true })) return;
         const cls = getActiveClass();
         if (!cls || !ui.openStudentId) return;
         const student = cls.students.find(s => s.id === ui.openStudentId);
@@ -3187,7 +3255,7 @@
       }
 
       function setStudentVolumePassages(volumeId, checked) {
-        if (!requireEditAccess()) return;
+        if (!requireEditAccess({ progress: true })) return;
         const cls = getActiveClass();
         if (!cls || !ui.openStudentId) return;
         const student = cls.students.find(s => s.id === ui.openStudentId);
@@ -3210,6 +3278,12 @@
       }
 
       // ================= Management Modal =================
+      function selectManagedClass(id) {
+        ui.manageClassId = id;
+        ui.manageStudentSearch = '';
+        ui.editingStudentId = null;
+      }
+
       function openManageModal(tab = 'classes') {
         if (!hasEditAccess()) {
           openPasswordDialog();
@@ -3222,11 +3296,9 @@
         ui.manageOpen = true;
         ui.manageTab = tab;
         ui.editingClassId = null;
-        ui.editingStudentId = null;
         ui.editingPassageId = null;
-        if (!ui.manageClassId || !state.classes.some(c => c.id === ui.manageClassId)) {
-          ui.manageClassId = state.activeClassId || (state.classes[0] ? state.classes[0].id : null);
-        }
+        // 从看板重新进入时跟随当前展示班级，弹窗内仍可单独指定管理班级。
+        selectManagedClass(state.activeClassId);
         renderManageModal();
         document.getElementById('manageModalBackdrop').classList.add('open');
       }
@@ -3333,7 +3405,7 @@
           const newCls = { id: uid('cls'), name, students: [] };
           state.classes.push(newCls);
           if (!state.activeClassId) state.activeClassId = newCls.id;
-          ui.manageClassId = newCls.id;
+          selectManagedClass(newCls.id);
           saveState();
           renderAll();
           renderManageModal();
@@ -3508,9 +3580,7 @@
 
         // Bindings
         document.getElementById('manageStudentClassSelect').addEventListener('cselect-change', e => {
-          ui.manageClassId = e.detail.value;
-          ui.manageStudentSearch = '';
-          ui.editingStudentId = null;
+          selectManagedClass(e.detail.value);
           renderManageModal();
         });
 
@@ -3914,7 +3984,9 @@
             <div class="backup-card">
               <div>
                 <h4>导出完整数据备份（JSON）</h4>
-                <p>所有数据已自动保存在本机浏览器中。如果教室电脑开启了还原卡或需要换机使用，建议定期导出备份文件。</p>
+                <p>${CLOUD_MODE
+                  ? '网站版使用云端 MySQL 存档。下载当前页面的完整数据副本，便于在误操作后恢复。备份不含密码或编辑权限。'
+                  : '离线版数据保存在本机浏览器中，不会自动上传到云端。换机、清理浏览器或使用还原卡前，请先导出备份。'}</p>
               </div>
               <div>
                 <button type="button" class="btn btn-outline" id="btnExportJson">下载完整备份 (.json)</button>
@@ -3989,7 +4061,7 @@
             '确认恢复',
             () => {
               state = createDefaultState();
-              ui.manageClassId = state.activeClassId;
+              selectManagedClass(state.activeClassId);
               saveState();
               renderAll();
               renderManageModal();
@@ -4051,6 +4123,66 @@
         // Add UTF-8 BOM for Windows Excel compatibility
         downloadFile(`${cls.name}_语文早读背诵进度_${formatDateStamp()}.csv`, '\uFEFF' + rows.join('\r\n'), 'text/csv;charset=utf-8');
         showToast('CSV 进度表已导出', 'success');
+      }
+
+      // 恢复会覆盖整份存档。先按接口约束校验原始数据，不能依靠 sanitizeState 静默丢弃坏记录。
+      function validateBackup(raw) {
+        if (raw?.version !== 1 || (raw.catalogVersion !== undefined &&
+          (!Number.isInteger(raw.catalogVersion) || raw.catalogVersion < 1 || raw.catalogVersion > CATALOG_VERSION))) {
+          throw new Error('备份版本无法识别，请选择本看板导出的 JSON 备份。');
+        }
+        const encoder = new TextEncoder();
+        const size = value => encoder.encode(value).length;
+        function checkText(value, limit, label, optional = false) {
+          if (typeof value !== 'string' || (!optional && !value.trim()) || size(value) > limit) {
+            throw new Error(`备份中的${label}缺失或长度无效。`);
+          }
+        }
+        function checkList(entries, limit, label) {
+          if (!Array.isArray(entries) || entries.length > limit) throw new Error(`备份中的${label}列表缺失或数量超限。`);
+          const ids = new Set();
+          for (const entry of entries) {
+            if (typeof entry?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(entry.id) || ids.has(entry.id)) {
+              throw new Error(`备份中的${label}编号缺失、重复或格式无效。`);
+            }
+            ids.add(entry.id);
+          }
+          return ids;
+        }
+        const passageIds = checkList(raw.passages, 1000, '篇目');
+        for (const passage of raw.passages) {
+          checkText(passage.title, 1024, '篇名');
+          checkText(passage.author, 512, '作者字段', true);
+          if (!VOLUMES.some(v => v.id === passage.volume)) throw new Error('备份中存在未知册别。');
+        }
+        checkList(raw.classes, 100, '班级');
+        if (!raw.classes.length && !raw.passages.length) throw new Error('备份内容为空，未覆盖当前数据。');
+        for (const cls of raw.classes) {
+          checkText(cls.name, 512, '班级名称');
+          checkList(cls.students, 1000, '学生');
+          for (const student of cls.students) {
+            checkText(student.name, 512, '学生姓名');
+            const ids = student.recited;
+            if (!Array.isArray(ids) || ids.length > passageIds.size || new Set(ids).size !== ids.length ||
+              ids.some(id => !passageIds.has(id))) {
+              throw new Error('备份中的背诵记录缺失、重复或指向不存在的篇目。');
+            }
+          }
+        }
+        const next = sanitizeState(raw);
+        if (CLOUD_MODE && size(JSON.stringify({ revision: cloud.revision, state: cloudSnapshot(next) })) > 2 * 1024 * 1024) {
+          throw new Error('备份超出云端 2 MB 的保存限制。');
+        }
+        return next;
+      }
+
+      function backupSummary(data) {
+        let students = 0, records = 0;
+        for (const cls of data.classes) {
+          students += cls.students.length;
+          for (const s of cls.students) records += s.recited.length;
+        }
+        return `${data.classes.length} 个班、${students} 名学生、${data.passages.length} 篇、${records} 条背诵记录`;
       }
 
       function exportBackupJson() {
@@ -4269,7 +4401,7 @@
         });
 
         document.getElementById('btnCheckAllScope').addEventListener('click', () => {
-          if (!requireEditAccess()) return;
+          if (!requireEditAccess({ progress: true })) return;
           setStudentVolumePassages(ui.modalVolume, true);
           showToast('已勾选当前范围全部篇目', 'success');
         });
@@ -4306,11 +4438,16 @@
         // Delegated actions inside Management Modal body
         const manageBody = document.getElementById('manageModalBody');
         manageBody.addEventListener('click', e => {
-          if (!ui.manageOpen || !requireEditAccess()) return;
+          // 直接绑定的按钮可能已经保存并重绘了表单，不要再次处理旧节点的冒泡事件。
+          if (!ui.manageOpen || !manageBody.contains(e.target) || !e.target.closest('button')) return;
+          if (!requireEditAccess()) return;
           // Class actions
           const switchBtn = e.target.closest('[data-switch-class]');
           if (switchBtn) {
             state.activeClassId = switchBtn.dataset.switchClass;
+            selectManagedClass(state.activeClassId);
+            ui.studentSearch = '';
+            document.getElementById('studentSearch').value = '';
             saveViewPreferences();
             renderAll();
             renderManageModal();
@@ -4319,7 +4456,7 @@
           }
           const manageStuBtn = e.target.closest('[data-manage-class-students]');
           if (manageStuBtn) {
-            ui.manageClassId = manageStuBtn.dataset.manageClassStudents;
+            selectManagedClass(manageStuBtn.dataset.manageClassStudents);
             ui.manageTab = 'students';
             renderManageModal();
             return;
@@ -4370,7 +4507,7 @@
                   state.activeClassId = state.classes[0] ? state.classes[0].id : null;
                 }
                 if (ui.manageClassId === id) {
-                  ui.manageClassId = state.activeClassId;
+                  selectManagedClass(state.activeClassId);
                 }
                 saveState();
                 renderAll();
@@ -4515,7 +4652,7 @@
           const deadlineAtStart = editDeadline;
           const reader = new FileReader();
           reader.onload = () => {
-            if (deadlineAtStart !== editDeadline || !requireEditAccess(false) || !ui.manageOpen || ui.manageTab !== 'students') return;
+            if (deadlineAtStart !== editDeadline || !requireEditAccess({ silent: true }) || !ui.manageOpen || ui.manageTab !== 'students') return;
             const textarea = document.getElementById('batchStudentTextarea');
             if (textarea) {
               textarea.value = String(reader.result || '');
@@ -4530,31 +4667,38 @@
           const file = e.target.files?.[0];
           e.target.value = '';
           if (!file || !ui.manageOpen || !requireEditAccess()) return;
+          if (file.size > 10 * 1024 * 1024) {
+            showToast('备份文件超过 10 MB，未导入。', 'error');
+            return;
+          }
           const deadlineAtStart = editDeadline;
           const reader = new FileReader();
+          reader.onerror = () => showToast('无法读取备份文件，未导入。', 'error');
           reader.onload = () => {
-            if (deadlineAtStart !== editDeadline || !requireEditAccess(false) || !ui.manageOpen || ui.manageTab !== 'backup') return;
+            if (deadlineAtStart !== editDeadline || !requireEditAccess({ silent: true }) || !ui.manageOpen || ui.manageTab !== 'backup') return;
+            let next;
             try {
-              const parsed = JSON.parse(String(reader.result || ''));
-              if (!parsed || !Array.isArray(parsed.classes) || !Array.isArray(parsed.passages)) {
-                throw new Error('格式不正确');
-              }
-              openConfirm(
-                '导入数据备份',
-                `备份文件包含 ${parsed.classes.length} 个班级、${parsed.passages.length} 篇必背篇目。确认覆盖当前全部数据并恢复吗？`,
-                '确认恢复',
-                () => {
-                  state = sanitizeState(parsed);
-                  ui.manageClassId = state.activeClassId;
-                  saveState();
-                  renderAll();
-                  renderManageModal();
-                  showToast('备份数据已成功恢复', 'success');
-                }
-              );
+              next = validateBackup(JSON.parse(reader.result));
             } catch (err) {
-              showToast('备份文件格式无效，无法导入', 'error');
+              showToast(err instanceof SyntaxError ? 'JSON 不完整或格式错误，未导入。' : err.message, 'error');
+              return;
             }
+            openConfirm(
+              '导入数据备份',
+              `当前：${backupSummary(state)}。备份：${backupSummary(next)}。确认用备份覆盖${CLOUD_MODE ? '云端' : '本机'}全部数据吗？`,
+              '确认覆盖',
+              () => {
+                if (!CLOUD_MODE && !persistLocalState(next)) return;
+                state = next;
+                selectManagedClass(state.activeClassId);
+                ui.studentSearch = '';
+                document.getElementById('studentSearch').value = '';
+                if (CLOUD_MODE) saveState();
+                renderAll();
+                renderManageModal();
+                showToast('备份数据已成功恢复', 'success');
+              }
+            );
           };
           reader.readAsText(file, 'utf-8');
         });
@@ -4568,7 +4712,7 @@
         document.getElementById('btnConfirmOk').addEventListener('click', () => {
           const cb = ui.confirmCallback;
           closeConfirm();
-          if (typeof cb === 'function' && requireEditAccess()) cb();
+          if (typeof cb === 'function') cb();
         });
 
         // Keyboard shortcuts
